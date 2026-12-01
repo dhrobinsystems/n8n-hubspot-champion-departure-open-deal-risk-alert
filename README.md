@@ -38,6 +38,8 @@ Waiting until a deal stalls or slips to notice a champion left costs pipeline. F
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 The workflow supports both **scheduled polling** (every 30 minutes by default) and **real-time webhook ingestion** (for external email bounce streams or LinkedIn/enrichment title-update events). Both triggers converge into a single normalized pipeline.
 
 ### ASCII Architecture Flow
