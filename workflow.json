@@ -1,0 +1,430 @@
+{
+  "name": "n8n-hubspot-champion-departure-open-deal-risk-alert",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 30
+            }
+          ]
+        }
+      },
+      "id": "node-schedule-trigger",
+      "name": "Schedule Trigger (30m Poll)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1520,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "champion-signal-ingest",
+        "authentication": "headerAuth",
+        "options": {
+          "responseMode": "onReceived"
+        }
+      },
+      "id": "node-webhook-trigger",
+      "name": "Webhook Trigger (Signal Ingest)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1520,
+        140
+      ],
+      "webhookId": "champion-signal-ingest-v1",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "YOUR_WEBHOOK_AUTH_CREDENTIAL_ID",
+          "name": "YOUR_WEBHOOK_AUTH_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const env = $env || {};\nconst items = $input.all();\n\nconst parseBool = (val, fallback) => {\n  if (val === undefined || val === null || val === '') return fallback;\n  return ['true', '1', 'yes', 'on'].includes(String(val).trim().toLowerCase());\n};\n\nconst parseIntSafe = (val, fallback) => {\n  const parsed = Number.parseInt(String(val ?? ''), 10);\n  return Number.isFinite(parsed) ? parsed : fallback;\n};\n\nconst parseCsvLower = (val, fallback) => {\n  const raw = val === undefined || val === null || String(val).trim() === '' ? fallback : String(val);\n  return raw\n    .split(',')\n    .map((s) => s.trim().toLowerCase())\n    .filter(Boolean);\n};\n\nconst config = {\n  dryRun: parseBool(env.DRY_RUN, true),\n  writeCrmNote: parseBool(env.WRITE_CRM_NOTE, false),\n  writeCrmTask: parseBool(env.WRITE_CRM_TASK, false),\n  writeDealRiskFlag: parseBool(env.WRITE_DEAL_RISK_FLAG, false),\n  sendSlackAlert: parseBool(env.SEND_SLACK_ALERT, false),\n  sendEmailAlert: parseBool(env.SEND_EMAIL_ALERT, false),\n  testPrefix: String(env.TEST_RECORD_PREFIX || 'zzz_TEST_'),\n  allowedTestDomains: parseCsvLower(env.ALLOWED_TEST_DOMAINS, 'example.invalid,test.example'),\n  excludedDealStages: parseCsvLower(env.EXCLUDED_DEAL_STAGES, 'closedwon,closedlost'),\n  minDealAmount: parseIntSafe(env.MIN_DEAL_AMOUNT, 0),\n  lookbackHours: parseIntSafe(env.BOUNCE_LOOKBACK_HOURS, 48),\n  maxDealsPerRun: Math.min(Math.max(parseIntSafe(env.MAX_DEALS_PER_RUN, 100), 1), 500),\n  alertCooldownHours: Math.max(parseIntSafe(env.ALERT_COOLDOWN_HOURS, 72), 1),\n  riskScoreThreshold: Math.max(parseIntSafe(env.RISK_SCORE_THRESHOLD, 60), 1),\n  slackChannelName: String(env.SLACK_CHANNEL_NAME || 'YOUR_SLACK_CHANNEL_NAME'),\n  alertFallbackEmail: String(env.ALERT_FALLBACK_EMAIL || 'sales-ops@example.invalid'),\n  hubspotApiBase: String(env.HUBSPOT_API_BASE || 'https://api.hubapi.com').replace(/\\/+$/, ''),\n  stateStaticDataKey: 'championRiskAlertStateV1'\n};\n\nif (!items || items.length === 0) {\n  return [\n    {\n      json: {\n        triggerType: 'schedule',\n        config,\n        incomingSignals: []\n      }\n    }\n  ];\n}\n\nconst first = items[0].json || {};\nconst isWebhook = Boolean(first.body || first.eventType || first.email || first.contactId || first.linkedinTitle);\n\nconst rawSignals = [];\nfor (const item of items) {\n  const payload = item.json?.body && typeof item.json.body === 'object' ? item.json.body : item.json;\n  if (payload && typeof payload === 'object' && Object.keys(payload).length > 0) {\n    rawSignals.push({\n      signalId: String(payload.signalId || payload.eventId || `sig_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`),\n      source: String(payload.source || (isWebhook ? 'webhook' : 'schedule')),\n      eventType: String(payload.eventType || payload.type || 'unknown').toLowerCase(),\n      email: String(payload.email || payload.recipientEmail || '').trim().toLowerCase(),\n      contactId: String(payload.contactId || payload.hsContactId || '').trim(),\n      linkedinUrl: String(payload.linkedinUrl || payload.profileUrl || '').trim(),\n      previousTitle: String(payload.previousTitle || payload.oldTitle || '').trim(),\n      currentTitle: String(payload.currentTitle || payload.newTitle || payload.jobTitle || '').trim(),\n      previousCompany: String(payload.previousCompany || payload.oldCompany || '').trim(),\n      currentCompany: String(payload.currentCompany || payload.newCompany || payload.company || '').trim(),\n      bounceReason: String(payload.bounceReason || payload.reason || payload.category || '').trim(),\n      occurredAt: String(payload.occurredAt || payload.timestamp || new Date().toISOString())\n    });\n  }\n}\n\nreturn [\n  {\n    json: {\n      triggerType: isWebhook ? 'webhook' : 'schedule',\n      config,\n      incomingSignals: rawSignals\n    }\n  }\n];"
+      },
+      "id": "node-normalize-config",
+      "name": "Normalize Config & Trigger",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1260,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const input = $input.first().json || {};\nconst config = input.config || {};\nconst excludedStages = Array.isArray(config.excludedDealStages) && config.excludedDealStages.length > 0\n  ? config.excludedDealStages\n  : ['closedwon', 'closedlost'];\n\nconst searchBody = {\n  filterGroups: [\n    {\n      filters: [\n        {\n          propertyName: 'dealstage',\n          operator: 'NOT_IN',\n          values: excludedStages\n        }\n      ]\n    }\n  ],\n  properties: [\n    'dealname',\n    'amount',\n    'dealstage',\n    'closedate',\n    'hubspot_owner_id',\n    'champion_risk_status',\n    'champion_risk_score',\n    'hs_lastmodifieddate'\n  ],\n  sorts: [\n    {\n      propertyName: 'amount',\n      direction: 'DESCENDING'\n    }\n  ],\n  limit: Number(config.maxDealsPerRun) || 100\n};\n\nreturn [\n  {\n    json: {\n      ...input,\n      hubspotSearchUrl: `${config.hubspotApiBase || 'https://api.hubapi.com'}/crm/v3/objects/deals/search`,\n      hubspotSearchBody: searchBody\n    }\n  }\n];"
+      },
+      "id": "node-build-search-query",
+      "name": "Build Deal Search Query",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1020,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.hubspotSearchUrl }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.hubspotSearchBody }}",
+        "options": {
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "node-hs-search-deals",
+      "name": "HubSpot Search Open Deals",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -760,
+        0
+      ],
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const prevData = $('Build Deal Search Query').first().json;\nconst config = prevData.config;\nconst incomingSignals = prevData.incomingSignals || [];\nconst triggerType = prevData.triggerType || 'schedule';\n\nconst resp = $input.first().json || {};\nconst httpStatus = Number(resp.statusCode ?? resp.status ?? (Array.isArray(resp.results) ? 200 : 500));\nconst isErrorResponse = Boolean(resp.error) || (httpStatus >= 400 && !Array.isArray(resp.results));\n\nif (isErrorResponse) {\n  const errMsg = resp.error?.message || resp.message || `HubSpot deal search failed with status ${httpStatus}`;\n  return [\n    {\n      json: {\n        pipelineStatus: 'error',\n        errorStage: 'hubspot_search_deals',\n        httpStatus,\n        errorMessage: String(errMsg),\n        config,\n        triggerType,\n        incomingSignals,\n        deals: []\n      }\n    }\n  ];\n}\n\nconst rawDeals = Array.isArray(resp.results) ? resp.results : [];\nconst deals = [];\n\nfor (const d of rawDeals) {\n  const props = d.properties || {};\n  const amount = Number.parseFloat(String(props.amount ?? '0'));\n  const numericAmount = Number.isFinite(amount) ? amount : 0;\n  const stage = String(props.dealstage || '').trim().toLowerCase();\n  const dealName = String(props.dealname || '').trim();\n\n  if (!d.id) continue;\n  if (config.excludedDealStages.includes(stage)) continue;\n  if (numericAmount < config.minDealAmount) continue;\n\n  deals.push({\n    dealId: String(d.id),\n    dealName: dealName || `Deal #${d.id}`,\n    amount: numericAmount,\n    dealStage: stage || 'unknown',\n    closeDate: props.closedate || null,\n    ownerId: props.hubspot_owner_id ? String(props.hubspot_owner_id) : null,\n    existingRiskStatus: props.champion_risk_status || null,\n    existingRiskScore: props.champion_risk_score ? Number(props.champion_risk_score) : null,\n    lastModifiedDate: props.hs_lastmodifieddate || null\n  });\n}\n\nreturn [\n  {\n    json: {\n      pipelineStatus: 'ok',\n      httpStatus,\n      config,\n      triggerType,\n      incomingSignals,\n      deals\n    }\n  }\n];"
+      },
+      "id": "node-validate-deals",
+      "name": "Validate & Filter Open Deals",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -520,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-deals-ok",
+              "leftValue": "={{ $json.pipelineStatus }}",
+              "rightValue": "ok",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "node-if-deals-ok",
+      "name": "If Deals Search Succeeded",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -280,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const inputData = $input.first().json;\nconst config = inputData.config;\nconst deals = inputData.deals || [];\nconst incomingSignals = inputData.incomingSignals || [];\nconst triggerType = inputData.triggerType || 'schedule';\n\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n\nconst hsRequest = async (method, path, body = null, attempt = 0) => {\n  const maxRetries = 4;\n  try {\n    const options = {\n      method,\n      url: `${config.hubspotApiBase}${path}`,\n      json: true,\n      returnFullResponse: true\n    };\n    if (body !== null) {\n      options.body = body;\n    }\n    const res = await this.helpers.httpRequestWithAuthentication.call(\n      this,\n      'httpBearerAuth',\n      options\n    );\n    const status = Number(res.statusCode ?? 200);\n    if ((status === 429 || status >= 500) && attempt < maxRetries) {\n      const retryAfterHeader = Number.parseFloat(String(res.headers?.['retry-after'] ?? ''));\n      const backoffMs = Number.isFinite(retryAfterHeader) && retryAfterHeader > 0\n        ? Math.min(retryAfterHeader * 1000, 15000)\n        : Math.min(500 * Math.pow(2, attempt) + Math.floor(Math.random() * 250), 10000);\n      await sleep(backoffMs);\n      return hsRequest(method, path, body, attempt + 1);\n    }\n    return { ok: status >= 200 && status < 300, status, body: res.body };\n  } catch (err) {\n    if (attempt < maxRetries) {\n      const backoffMs = Math.min(500 * Math.pow(2, attempt) + Math.floor(Math.random() * 250), 10000);\n      await sleep(backoffMs);\n      return hsRequest(method, path, body, attempt + 1);\n    }\n    return { ok: false, status: 500, error: String(err.message || err) };\n  }\n};\n\nconst ownerIds = [...new Set(deals.map((d) => d.ownerId).filter(Boolean))];\nconst ownersById = {};\nif (ownerIds.length > 0) {\n  const ownersRes = await hsRequest('GET', '/crm/v3/owners?limit=100&archived=false');\n  if (ownersRes.ok && Array.isArray(ownersRes.body?.results)) {\n    for (const o of ownersRes.body.results) {\n      ownersById[String(o.id)] = {\n        ownerId: String(o.id),\n        name: [o.firstName, o.lastName].filter(Boolean).join(' ').trim() || o.email || `Owner #${o.id}`,\n        email: o.email || config.alertFallbackEmail\n      };\n    }\n  }\n}\n\nconst enrichedDeals = [];\nconst fetchWarnings = [];\n\nfor (const deal of deals) {\n  await sleep(75);\n  const assocRes = await hsRequest('GET', `/crm/v4/objects/deals/${encodeURIComponent(deal.dealId)}/associations/contacts`);\n  if (!assocRes.ok) {\n    fetchWarnings.push({\n      dealId: deal.dealId,\n      step: 'associations',\n      status: assocRes.status,\n      detail: assocRes.error || assocRes.body?.message || 'Association lookup failed'\n    });\n    continue;\n  }\n\n  const assocResults = Array.isArray(assocRes.body?.results) ? assocRes.body.results : [];\n  if (assocResults.length === 0) continue;\n\n  const rankedAssocs = assocResults\n    .map((a) => {\n      const labels = Array.isArray(a.associationTypes) ? a.associationTypes.map((t) => String(t.label || '').toLowerCase()) : [];\n      const isPrimary = labels.some((l) => l.includes('primary') || l.includes('champion') || l.includes('decision'));\n      return {\n        contactId: String(a.toObjectId),\n        isPrimary,\n        labels\n      };\n    })\n    .sort((a, b) => (b.isPrimary ? 1 : 0) - (a.isPrimary ? 1 : 0));\n\n  const targetContactIds = rankedAssocs.slice(0, 3).map((x) => x.contactId);\n  const batchReadRes = await hsRequest('POST', '/crm/v3/objects/contacts/batch/read', {\n    properties: [\n      'email',\n      'firstname',\n      'lastname',\n      'jobtitle',\n      'company',\n      'hs_email_bounce',\n      'hs_email_hard_bounce_reason',\n      'hs_email_optout',\n      'linkedin_profile_url',\n      'linkedinbio',\n      'notes_last_updated'\n    ],\n    inputs: targetContactIds.map((id) => ({ id }))\n  });\n\n  if (!batchReadRes.ok) {\n    fetchWarnings.push({\n      dealId: deal.dealId,\n      step: 'batch_read_contacts',\n      status: batchReadRes.status,\n      detail: batchReadRes.error || batchReadRes.body?.message || 'Contact batch read failed'\n    });\n    continue;\n  }\n\n  const contactMap = {};\n  for (const c of batchReadRes.body?.results || []) {\n    contactMap[String(c.id)] = c.properties || {};\n  }\n\n  const owner = deal.ownerId && ownersById[deal.ownerId]\n    ? ownersById[deal.ownerId]\n    : {\n        ownerId: deal.ownerId || 'unassigned',\n        name: 'Unassigned AE',\n        email: config.alertFallbackEmail\n      };\n\n  for (const assoc of rankedAssocs.slice(0, 3)) {\n    const cProps = contactMap[assoc.contactId];\n    if (!cProps) continue;\n    const email = String(cProps.email || '').trim().toLowerCase();\n    const domain = email.includes('@') ? email.split('@')[1] : '';\n    const fullName = [cProps.firstname, cProps.lastname].filter(Boolean).join(' ').trim() || email || `Contact #${assoc.contactId}`;\n\n    enrichedDeals.push({\n      dealId: deal.dealId,\n      dealName: deal.dealName,\n      amount: deal.amount,\n      dealStage: deal.dealStage,\n      closeDate: deal.closeDate,\n      existingRiskStatus: deal.existingRiskStatus,\n      existingRiskScore: deal.existingRiskScore,\n      owner,\n      contact: {\n        contactId: assoc.contactId,\n        fullName,\n        email,\n        domain,\n        isPrimaryAssociation: assoc.isPrimary,\n        associationLabels: assoc.labels,\n        jobTitle: String(cProps.jobtitle || '').trim(),\n        company: String(cProps.company || '').trim(),\n        hsEmailBounce: String(cProps.hs_email_bounce || '').trim().toLowerCase(),\n        hsHardBounceReason: String(cProps.hs_email_hard_bounce_reason || '').trim(),\n        linkedinUrl: String(cProps.linkedin_profile_url || '').trim()\n      }\n    });\n  }\n}\n\nreturn [\n  {\n    json: {\n      pipelineStatus: 'ok',\n      triggerType,\n      config,\n      incomingSignals,\n      enrichedDeals,\n      fetchWarnings\n    }\n  }\n];"
+      },
+      "id": "node-fetch-contacts-owners",
+      "name": "Fetch Deal Contacts & Owners",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -40,
+        -80
+      ],
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const input = $input.first().json;\nconst config = input.config;\nconst enrichedDeals = input.enrichedDeals || [];\nconst incomingSignals = input.incomingSignals || [];\nconst fetchWarnings = input.fetchWarnings || [];\n\nconst staticData = $getWorkflowStaticData('global');\nif (!staticData[config.stateStaticDataKey] || typeof staticData[config.stateStaticDataKey] !== 'object') {\n  staticData[config.stateStaticDataKey] = {\n    snapshots: {},\n    alertedKeys: {}\n  };\n}\nconst state = staticData[config.stateStaticDataKey];\n\nconst nowMs = Date.now();\nconst cooldownMs = config.alertCooldownHours * 3600 * 1000;\n\nfor (const [key, ts] of Object.entries(state.alertedKeys)) {\n  if (nowMs - Number(ts) > cooldownMs * 3) {\n    delete state.alertedKeys[key];\n  }\n}\n\nconst departureKeywords = [\n  'former',\n  'ex-',\n  'formerly',\n  'alumni',\n  'retired',\n  'seeking opportunities',\n  'open to work',\n  'consultant',\n  'advisor',\n  'independent'\n];\n\nconst seniorityKeywords = ['vp', 'vice president', 'chief', 'cfo', 'cio', 'cto', 'coo', 'cmo', 'cro', 'director', 'head of', 'founder', 'svp', 'evp'];\n\nconst isSyntheticTestRecord = (record) => {\n  const name = String(record.dealName || '').toLowerCase();\n  const contactName = String(record.contact?.fullName || '').toLowerCase();\n  const domain = String(record.contact?.domain || '').toLowerCase();\n  const prefix = String(config.testPrefix || 'zzz_test_').toLowerCase();\n  if (prefix && (name.startsWith(prefix) || contactName.startsWith(prefix))) return true;\n  if (domain && config.allowedTestDomains.includes(domain)) return true;\n  return false;\n};\n\nconst evaluatedAlerts = [];\nconst skippedSummary = {\n  totalPairsEvaluated: enrichedDeals.length,\n  belowThreshold: 0,\n  cooldownSuppressed: 0,\n  syntheticDryRunFiltered: 0\n};\n\nfor (const item of enrichedDeals) {\n  const c = item.contact;\n  const pairKey = `${item.dealId}:${c.contactId}`;\n  const prevSnapshot = state.snapshots[pairKey] || null;\n\n  const matchedSignals = incomingSignals.filter((sig) => {\n    const idMatch = sig.contactId && sig.contactId === c.contactId;\n    const emailMatch = sig.email && c.email && sig.email === c.email;\n    return idMatch || emailMatch;\n  });\n\n  const bounceSignals = matchedSignals.filter((s) =>\n    ['email_bounce', 'hard_bounce', 'bounce', 'undeliverable', 'mailbox_full_permanent'].includes(s.eventType)\n  );\n  const linkedinSignals = matchedSignals.filter((s) =>\n    ['linkedin_title_change', 'linkedin_update', 'title_change', 'role_change', 'company_change'].includes(s.eventType)\n  );\n\n  const hasHubSpotBounce = Boolean(c.hsEmailBounce) && !['false', '0', 'none', 'null'].includes(c.hsEmailBounce);\n  const hasBounceSignal = hasHubSpotBounce || bounceSignals.length > 0;\n\n  const currentTitleLower = (linkedinSignals[0]?.currentTitle || c.jobTitle || '').toLowerCase();\n  const prevTitleKnown = linkedinSignals[0]?.previousTitle || prevSnapshot?.jobTitle || '';\n  const prevCompanyKnown = linkedinSignals[0]?.previousCompany || prevSnapshot?.company || '';\n  const currentCompanyKnown = linkedinSignals[0]?.currentCompany || c.company || '';\n\n  const titleChangedFromPrev = Boolean(\n    prevTitleKnown &&\n    c.jobTitle &&\n    prevTitleKnown.trim().toLowerCase() !== c.jobTitle.trim().toLowerCase()\n  );\n  const companyChangedFromPrev = Boolean(\n    prevCompanyKnown &&\n    currentCompanyKnown &&\n    prevCompanyKnown.trim().toLowerCase() !== currentCompanyKnown.trim().toLowerCase()\n  );\n  const hasDepartureKeywordInTitle = departureKeywords.some((kw) => currentTitleLower.includes(kw));\n  const hasLinkedInSignal = linkedinSignals.length > 0 || titleChangedFromPrev || companyChangedFromPrev || hasDepartureKeywordInTitle;\n\n  let riskScore = 0;\n  const reasons = [];\n\n  if (hasBounceSignal) {\n    riskScore += 45;\n    const bounceDetail = bounceSignals[0]?.bounceReason || c.hsHardBounceReason || 'Email bounce detected';\n    reasons.push(`Email bounce signal (${bounceDetail})`);\n  }\n\n  if (linkedinSignals.length > 0 || titleChangedFromPrev || companyChangedFromPrev) {\n    riskScore += 35;\n    if (linkedinSignals.length > 0 && linkedinSignals[0].currentTitle) {\n      reasons.push(`LinkedIn/title update: \"${prevTitleKnown || 'Unknown'}\" -> \"${linkedinSignals[0].currentTitle}\"`);\n    } else if (titleChangedFromPrev) {\n      reasons.push(`Contact job title changed from \"${prevTitleKnown}\" to \"${c.jobTitle}\"`);\n    } else if (companyChangedFromPrev) {\n      reasons.push(`Company changed from \"${prevCompanyKnown}\" to \"${currentCompanyKnown}\"`);\n    }\n  }\n\n  if (hasDepartureKeywordInTitle) {\n    riskScore += 20;\n    reasons.push(`Title contains departure/transition indicator (\"${c.jobTitle || linkedinSignals[0]?.currentTitle}\")`);\n  }\n\n  if (hasBounceSignal && hasLinkedInSignal) {\n    riskScore += 15;\n    reasons.push('Corroborated multi-channel departure signal (bounce + profile/role change)');\n  }\n\n  if (c.isPrimaryAssociation) {\n    riskScore += 10;\n    reasons.push('Contact is tagged as Primary / Champion / Decision Maker on open deal');\n  }\n\n  if (seniorityKeywords.some((kw) => currentTitleLower.includes(kw))) {\n    riskScore += 10;\n    reasons.push('Senior/executive stakeholder role');\n  }\n\n  riskScore = Math.min(riskScore, 100);\n\n  state.snapshots[pairKey] = {\n    jobTitle: c.jobTitle,\n    company: c.company,\n    hsEmailBounce: c.hsEmailBounce,\n    lastSeenAt: new Date().toISOString()\n  };\n\n  if (riskScore < config.riskScoreThreshold) {\n    skippedSummary.belowThreshold += 1;\n    continue;\n  }\n\n  const signalFingerprint = [\n    hasBounceSignal ? 'b1' : 'b0',\n    hasLinkedInSignal ? 'l1' : 'l0',\n    currentTitleLower.slice(0, 32)\n  ].join(':');\n  const dedupKey = `${pairKey}:${signalFingerprint}`;\n  const lastAlertedAt = Number(state.alertedKeys[dedupKey] || 0);\n\n  if (lastAlertedAt > 0 && nowMs - lastAlertedAt < cooldownMs) {\n    skippedSummary.cooldownSuppressed += 1;\n    continue;\n  }\n\n  const isTestRecord = isSyntheticTestRecord(item);\n  const effectiveDryRun = config.dryRun || (!isTestRecord && !config.writeCrmNote && !config.writeCrmTask && !config.writeDealRiskFlag && !config.sendSlackAlert && !config.sendEmailAlert);\n\n  state.alertedKeys[dedupKey] = nowMs;\n\n  evaluatedAlerts.push({\n    alertId: `risk_${item.dealId}_${c.contactId}_${Math.floor(nowMs / 1000)}`,\n    dedupKey,\n    detectedAt: new Date().toISOString(),\n    dryRun: effectiveDryRun,\n    isSyntheticTestRecord: isTestRecord,\n    riskScore,\n    riskLevel: riskScore >= 80 ? 'CRITICAL' : 'HIGH',\n    deal: {\n      dealId: item.dealId,\n      dealName: item.dealName,\n      amount: item.amount,\n      dealStage: item.dealStage,\n      closeDate: item.closeDate\n    },\n    contact: c,\n    owner: item.owner,\n    reasons,\n    recommendedActions: [\n      `Contact ${item.owner.name} to confirm multi-threading coverage on \"${item.dealName}\".`,\n      `Verify ${c.fullName}'s current role before next executive or commercial call.`,\n      'Identify secondary economic buyer or technical sponsor if champion departed.'\n    ]\n  });\n}\n\nreturn [\n  {\n    json: {\n      pipelineStatus: 'ok',\n      config,\n      alerts: evaluatedAlerts,\n      skippedSummary,\n      fetchWarnings\n    }\n  }\n];"
+      },
+      "id": "node-evaluate-risk",
+      "name": "Cross-Reference & Score Risk",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        200,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-has-alerts",
+              "leftValue": "={{ ($json.alerts || []).length }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "node-if-has-alerts",
+      "name": "If Risk Alerts Found",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        440,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const input = $input.first().json;\nconst config = input.config;\nconst alerts = input.alerts || [];\nconst skippedSummary = input.skippedSummary || {};\nconst fetchWarnings = input.fetchWarnings || [];\n\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n\nconst hsMutate = async (method, path, body, attempt = 0) => {\n  const maxRetries = 4;\n  try {\n    const res = await this.helpers.httpRequestWithAuthentication.call(this, 'httpBearerAuth', {\n      method,\n      url: `${config.hubspotApiBase}${path}`,\n      body,\n      json: true,\n      returnFullResponse: true\n    });\n    const status = Number(res.statusCode ?? 200);\n    if ((status === 429 || status >= 500) && attempt < maxRetries) {\n      const retryAfterHeader = Number.parseFloat(String(res.headers?.['retry-after'] ?? ''));\n      const backoffMs = Number.isFinite(retryAfterHeader) && retryAfterHeader > 0\n        ? Math.min(retryAfterHeader * 1000, 15000)\n        : Math.min(500 * Math.pow(2, attempt) + Math.floor(Math.random() * 250), 10000);\n      await sleep(backoffMs);\n      return hsMutate(method, path, body, attempt + 1);\n    }\n    return { ok: status >= 200 && status < 300, status, body: res.body };\n  } catch (err) {\n    if (attempt < maxRetries) {\n      const backoffMs = Math.min(500 * Math.pow(2, attempt) + Math.floor(Math.random() * 250), 10000);\n      await sleep(backoffMs);\n      return hsMutate(method, path, body, attempt + 1);\n    }\n    return { ok: false, status: 500, error: String(err.message || err) };\n  }\n};\n\nconst results = [];\n\nfor (const alert of alerts) {\n  const actionLog = {\n    alertId: alert.alertId,\n    dealId: alert.deal.dealId,\n    dealName: alert.deal.dealName,\n    contactName: alert.contact.fullName,\n    ownerName: alert.owner.name,\n    riskScore: alert.riskScore,\n    riskLevel: alert.riskLevel,\n    dryRun: config.dryRun,\n    crmNoteCreated: false,\n    crmTaskCreated: false,\n    dealFlagUpdated: false,\n    slackDispatched: false,\n    errors: []\n  };\n\n  const summaryText = [\n    `Champion Departure Risk (${alert.riskLevel} - Score ${alert.riskScore}/100)`,\n    `Deal: ${alert.deal.dealName} (#${alert.deal.dealId}) | Amount: $${alert.deal.amount.toLocaleString()} | Stage: ${alert.deal.dealStage}`,\n    `Champion/Contact: ${alert.contact.fullName} <${alert.contact.email || 'no-email'}> | Title: ${alert.contact.jobTitle || 'N/A'}`,\n    `Account Owner (AE): ${alert.owner.name} <${alert.owner.email}>`,\n    `Signals: ${alert.reasons.join('; ')}`\n  ].join('\\n');\n\n  if (config.dryRun) {\n    actionLog.preview = summaryText;\n    results.push(actionLog);\n    continue;\n  }\n\n  if (config.writeDealRiskFlag) {\n    const patchRes = await hsMutate('PATCH', `/crm/v3/objects/deals/${encodeURIComponent(alert.deal.dealId)}`, {\n      properties: {\n        champion_risk_status: alert.riskLevel,\n        champion_risk_score: String(alert.riskScore)\n      }\n    });\n    if (patchRes.ok) {\n      actionLog.dealFlagUpdated = true;\n    } else {\n      actionLog.errors.push(`deal_patch_failed:${patchRes.status}`);\n    }\n  }\n\n  if (config.writeCrmNote) {\n    const noteRes = await hsMutate('POST', '/crm/v3/objects/notes', {\n      properties: {\n        hs_timestamp: new Date().toISOString(),\n        hs_note_body: summaryText,\n        hubspot_owner_id: alert.owner.ownerId !== 'unassigned' ? alert.owner.ownerId : undefined\n      },\n      associations: [\n        {\n          to: { id: alert.deal.dealId },\n          types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 214 }]\n        },\n        {\n          to: { id: alert.contact.contactId },\n          types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 202 }]\n        }\n      ]\n    });\n    if (noteRes.ok) {\n      actionLog.crmNoteCreated = true;\n    } else {\n      actionLog.errors.push(`note_create_failed:${noteRes.status}`);\n    }\n  }\n\n  if (config.writeCrmTask) {\n    const dueDate = new Date(Date.now() + 24 * 3600 * 1000).toISOString();\n    const taskRes = await hsMutate('POST', '/crm/v3/objects/tasks', {\n      properties: {\n        hs_timestamp: dueDate,\n        hs_task_subject: `[Champion Risk] Verify ${alert.contact.fullName} on ${alert.deal.dealName}`,\n        hs_task_body: summaryText,\n        hs_task_status: 'NOT_STARTED',\n        hs_task_priority: 'HIGH',\n        hubspot_owner_id: alert.owner.ownerId !== 'unassigned' ? alert.owner.ownerId : undefined\n      },\n      associations: [\n        {\n          to: { id: alert.deal.dealId },\n          types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 216 }]\n        }\n      ]\n    });\n    if (taskRes.ok) {\n      actionLog.crmTaskCreated = true;\n    } else {\n      actionLog.errors.push(`task_create_failed:${taskRes.status}`);\n    }\n  }\n\n  if (config.sendSlackAlert) {\n    try {\n      await this.helpers.httpRequestWithAuthentication.call(this, 'slackApi', {\n        method: 'POST',\n        url: 'https://slack.com/api/chat.postMessage',\n        body: {\n          channel: config.slackChannelName,\n          text: `🚨 *${alert.riskLevel} Champion Risk* — *${alert.deal.dealName}* (Score: *${alert.riskScore}/100*)`,\n          blocks: [\n            {\n              type: 'section',\n              text: {\n                type: 'mrkdwn',\n                text: `🚨 *${alert.riskLevel} Champion Departure Risk* (Score: *${alert.riskScore}/100*)\\n*Deal:* ${alert.deal.dealName} (\\$${alert.deal.amount.toLocaleString()}) · Stage: \\`${alert.deal.dealStage}\\`\\n*Contact:* ${alert.contact.fullName} (${alert.contact.email || 'no email'}) · Title: *${alert.contact.jobTitle || 'N/A'}*\\n*Owner (AE):* ${alert.owner.name} (${alert.owner.email})\\n*Signals:* ${alert.reasons.map((r) => `• ${r}`).join('\\n')}`\n              }\n            }\n          ]\n        },\n        json: true\n      });\n      actionLog.slackDispatched = true;\n    } catch (err) {\n      actionLog.errors.push(`slack_failed:${String(err.message || err)}`);\n    }\n  }\n\n  results.push(actionLog);\n}\n\nreturn [\n  {\n    json: {\n      pipelineStatus: 'completed',\n      dryRun: config.dryRun,\n      alertsProcessed: results.length,\n      results,\n      skippedSummary,\n      fetchWarnings\n    }\n  }\n];"
+      },
+      "id": "node-execute-actions",
+      "name": "Execute Guarded Alerts & CRM Writes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        -160
+      ],
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        },
+        "slackApi": {
+          "id": "YOUR_SLACK_CREDENTIAL_ID",
+          "name": "YOUR_SLACK_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const input = $input.first().json || {};\nreturn [\n  {\n    json: {\n      pipelineStatus: input.pipelineStatus || 'no_alerts',\n      completedAt: new Date().toISOString(),\n      dryRun: input.config?.dryRun ?? true,\n      alertsCount: (input.alerts || []).length,\n      skippedSummary: input.skippedSummary || null,\n      fetchWarnings: input.fetchWarnings || [],\n      errorStage: input.errorStage || null,\n      httpStatus: input.httpStatus || null,\n      errorMessage: input.errorMessage || null\n    }\n  }\n];"
+      },
+      "id": "node-telemetry-summary",
+      "name": "Build Run Telemetry Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 1. Triggers & Config Normalization\n- Polls open deals every 30 minutes (Schedule Trigger) or ingests real-time email bounce / LinkedIn role-change events (Webhook Trigger).\n- Normalizes DRY_RUN=true by default so initial runs never mutate CRM records or post live Slack alerts.",
+        "height": 220,
+        "width": 540,
+        "color": 4
+      },
+      "id": "sticky-triggers-config",
+      "name": "Sticky: Triggers & Config",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1560,
+        -380
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 2. HubSpot Deal, Contact & Owner Enrichment\n- Builds the search query in code and searches open deals excluding closed stages (closedwon, closedlost).\n- Validates HTTP status before traversing deal-to-contact associations and batch-reading contact properties with exponential backoff on 429/5xx.",
+        "height": 220,
+        "width": 760,
+        "color": 5
+      },
+      "id": "sticky-hs-enrichment",
+      "name": "Sticky: HubSpot Enrichment",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1040,
+        -380
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 3. Cross-Reference, Risk Scoring & Guarded Dispatch\n- Correlates bounce signals and LinkedIn/title/company updates against deal contacts.\n- Enforces per-deal/contact deduplication cooldowns and DRY_RUN safety gates before writing notes/tasks or alerting Slack.",
+        "height": 220,
+        "width": 740,
+        "color": 6
+      },
+      "id": "sticky-scoring-dispatch",
+      "name": "Sticky: Scoring & Guarded Dispatch",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        160,
+        -380
+      ]
+    }
+  ],
+  "connections": {
+    "Schedule Trigger (30m Poll)": {
+      "main": [
+        [
+          {
+            "node": "Normalize Config & Trigger",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Trigger (Signal Ingest)": {
+      "main": [
+        [
+          {
+            "node": "Normalize Config & Trigger",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Config & Trigger": {
+      "main": [
+        [
+          {
+            "node": "Build Deal Search Query",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Deal Search Query": {
+      "main": [
+        [
+          {
+            "node": "HubSpot Search Open Deals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot Search Open Deals": {
+      "main": [
+        [
+          {
+            "node": "Validate & Filter Open Deals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate & Filter Open Deals": {
+      "main": [
+        [
+          {
+            "node": "If Deals Search Succeeded",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Deals Search Succeeded": {
+      "main": [
+        [
+          {
+            "node": "Fetch Deal Contacts & Owners",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Run Telemetry Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Deal Contacts & Owners": {
+      "main": [
+        [
+          {
+            "node": "Cross-Reference & Score Risk",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cross-Reference & Score Risk": {
+      "main": [
+        [
+          {
+            "node": "If Risk Alerts Found",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Risk Alerts Found": {
+      "main": [
+        [
+          {
+            "node": "Execute Guarded Alerts & CRM Writes",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Run Telemetry Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "1.0.1"
+}
